@@ -1,5 +1,6 @@
 """OptiBot: answers questions from the File Search store, with cited article URLs.
 
+    uvicorn app:app --reload             # chat server: POST /chat, GET /health, UI at /
     python app.py                        # sanity check: a sample and an off-topic question
     python app.py "How do I ...?"        # ask one question
 """
@@ -10,13 +11,22 @@ import logging
 import os
 import re
 import sys
+import threading
+import time
+from collections import deque
 from functools import lru_cache
+from pathlib import Path
 
+from dotenv import load_dotenv
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse
 from google import genai
 from google.genai import types
+from pydantic import BaseModel
 
 from uploader import make_client
 
+load_dotenv()  # uvicorn imports this module directly; real env vars take precedence
 log = logging.getLogger(__name__)
 
 DEFAULT_MODEL = "gemini-3.8-flash"
@@ -105,6 +115,96 @@ def count_bullets(answer: str) -> int:
     return len(re.findall(r"^\s*(?:[-*•]|\d+[.)])\s+", answer, re.MULTILINE))
 
 
+# --- HTTP server ------------------------------------------------------------------
+
+MAX_MESSAGE_CHARS = 1000
+RATE_WINDOW = 60.0  # seconds
+RATE_PER_IP = 10  # requests per window per client
+RATE_GLOBAL = 60  # requests per window overall, so many IPs cannot drain the quota either
+INDEX_HTML = Path(__file__).parent / "static" / "index.html"
+
+
+class RateLimiter:
+    """Sliding-window limiter kept in memory: fine for a single small instance."""
+
+    def __init__(self, per_key: int, total: int, window: float) -> None:
+        self.per_key, self.total, self.window = per_key, total, window
+        self._hits: dict[str, deque[float]] = {}
+        self._all: deque[float] = deque()
+        self._lock = threading.Lock()
+
+    def allow(self, key: str, now: float | None = None) -> bool:
+        now = time.monotonic() if now is None else now
+        cutoff = now - self.window
+        with self._lock:
+            for hits in (self._all, self._hits.get(key, deque())):
+                while hits and hits[0] <= cutoff:
+                    hits.popleft()
+            for k in [k for k, v in self._hits.items() if not v]:  # forget idle clients
+                del self._hits[k]
+            hits = self._hits.setdefault(key, deque())
+            if len(hits) >= self.per_key or len(self._all) >= self.total:
+                return False
+            hits.append(now)
+            self._all.append(now)
+            return True
+
+    def reset(self) -> None:
+        with self._lock:
+            self._hits.clear()
+            self._all.clear()
+
+
+limiter = RateLimiter(RATE_PER_IP, RATE_GLOBAL, RATE_WINDOW)
+app = FastAPI(title="OptiBot", docs_url=None, redoc_url=None, openapi_url=None)
+
+
+class ChatRequest(BaseModel):
+    message: str
+
+
+class ChatResponse(BaseModel):
+    answer: str
+    sources: list[str]
+
+
+def client_ip(request: Request) -> str:
+    # Behind Railway's proxy the peer is the proxy. The proxy appends the real client
+    # address to X-Forwarded-For, so the last entry is the one a client cannot forge.
+    forwarded = request.headers.get("x-forwarded-for", "")
+    if forwarded.strip():
+        return forwarded.split(",")[-1].strip()
+    return request.client.host if request.client else "unknown"
+
+
+@app.get("/health")
+def health() -> dict:
+    return {"status": "ok"}
+
+
+@app.get("/", include_in_schema=False)
+def index() -> FileResponse:
+    return FileResponse(INDEX_HTML)
+
+
+@app.post("/chat", response_model=ChatResponse)
+def chat(body: ChatRequest, request: Request) -> dict:
+    # A sync handler: FastAPI runs it in a thread pool, so the blocking Gemini call
+    # does not stall other requests.
+    message = body.message.strip()
+    if not message:
+        raise HTTPException(400, "Please type a question.")
+    if len(message) > MAX_MESSAGE_CHARS:
+        raise HTTPException(400, f"Please keep questions under {MAX_MESSAGE_CHARS} characters.")
+    if not limiter.allow(client_ip(request)):
+        raise HTTPException(429, "Too many questions. Please wait a minute and try again.")
+    try:
+        return ask(message)
+    except Exception:
+        log.exception("ask failed")
+        raise HTTPException(502, "The assistant is unavailable right now. Please try again later.")
+
+
 def _print_result(question: str, result: dict) -> None:
     print(f"\nQ: {question}\n\n{result['answer']}\n\nSources:")
     for url in result["sources"]:
@@ -113,9 +213,6 @@ def _print_result(question: str, result: dict) -> None:
 
 
 def main(argv: list[str]) -> int:
-    from dotenv import load_dotenv
-
-    load_dotenv()
     logging.basicConfig(level=logging.WARNING, format="%(asctime)s %(levelname)s %(message)s")
     sys.stdout.reconfigure(encoding="utf-8")  # answers contain characters cp1252 lacks
 

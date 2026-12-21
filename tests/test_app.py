@@ -93,3 +93,86 @@ def test_url_read_from_chunk_text_without_metadata():
 
 def test_count_bullets():
     assert app.count_bullets("Intro\n• a\n- b\n* c\n1. d\n**bold** text\n") == 4
+
+
+# --- HTTP server ---------------------------------------------------------------------
+
+from fastapi.testclient import TestClient  # noqa: E402
+
+
+@pytest.fixture
+def http(monkeypatch):
+    app.limiter.reset()
+    asked = []
+
+    def fake_ask(question):
+        asked.append(question)
+        return {"answer": "Do this.", "sources": [f"{BASE}/1-A"]}
+
+    monkeypatch.setattr(app, "ask", fake_ask)
+    client = TestClient(app.app)
+    client.asked = asked
+    yield client
+    app.limiter.reset()
+
+
+def test_health(http):
+    assert http.get("/health").status_code == 200
+
+
+def test_index_serves_ui_without_key(http, monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "secret-key-123")
+    res = http.get("/")
+    assert res.status_code == 200
+    assert "text/html" in res.headers["content-type"]
+    assert "secret-key-123" not in res.text
+
+
+def test_chat_returns_answer_and_sources(http):
+    res = http.post("/chat", json={"message": "  How?  "})
+    assert res.status_code == 200
+    assert res.json() == {"answer": "Do this.", "sources": [f"{BASE}/1-A"]}
+    assert http.asked == ["How?"]
+
+
+@pytest.mark.parametrize("message", ["", "   \n ", "x" * (app.MAX_MESSAGE_CHARS + 1)])
+def test_chat_rejects_empty_and_long_messages(http, message):
+    assert http.post("/chat", json={"message": message}).status_code == 400
+    assert http.asked == []
+
+
+def test_chat_accepts_message_at_the_limit(http):
+    assert http.post("/chat", json={"message": "x" * app.MAX_MESSAGE_CHARS}).status_code == 200
+
+
+def test_chat_rejects_bad_body(http):
+    assert http.post("/chat", json={}).status_code == 422
+    assert http.post("/chat", json={"message": 5}).status_code == 422
+
+
+def test_chat_is_rate_limited_per_ip(http):
+    for _ in range(app.RATE_PER_IP):
+        assert http.post("/chat", json={"message": "q"}, headers={"X-Forwarded-For": "1.1.1.1"}).status_code == 200
+    assert http.post("/chat", json={"message": "q"}, headers={"X-Forwarded-For": "1.1.1.1"}).status_code == 429
+    # The proxy appends the real address, so a forged first entry does not help.
+    assert http.post("/chat", json={"message": "q"}, headers={"X-Forwarded-For": "9.9.9.9, 1.1.1.1"}).status_code == 429
+    assert http.post("/chat", json={"message": "q"}, headers={"X-Forwarded-For": "2.2.2.2"}).status_code == 200
+
+
+def test_chat_hides_upstream_errors(http, monkeypatch):
+    def boom(question):
+        raise RuntimeError("API key invalid: secret-key-123")
+
+    monkeypatch.setattr(app, "ask", boom)
+    res = http.post("/chat", json={"message": "q"})
+    assert res.status_code == 502
+    assert "secret" not in res.text
+
+
+def test_rate_limiter_window_and_global_cap():
+    limiter = app.RateLimiter(per_key=2, total=3, window=60)
+    assert limiter.allow("a", 0) and limiter.allow("a", 1)
+    assert not limiter.allow("a", 2)  # per-key cap
+    assert limiter.allow("b", 3)
+    assert not limiter.allow("c", 4)  # global cap
+    assert limiter.allow("a", 61)  # oldest hit left the window
