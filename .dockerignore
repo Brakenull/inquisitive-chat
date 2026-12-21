@@ -1,0 +1,11 @@
+# Keep secrets, local state and dev files out of the build context.
+.env
+.env.*
+.git/
+.claude/
+.venv/
+data/
+tests/
+__pycache__/
+.pytest_cache/
+*.log
