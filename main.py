@@ -202,6 +202,12 @@ def main() -> int:
         database_url = os.environ.get("DATABASE_URL")
         if not database_url:
             raise RuntimeError("DATABASE_URL is not set")
+        if not database_url.startswith(("postgresql://", "postgres://")):
+            # Checked here because psycopg's parse error quotes the value, password included.
+            raise RuntimeError(
+                "DATABASE_URL must be a URL starting with postgresql:// "
+                "(on Railway: ${{Postgres.DATABASE_URL}}, no quotes)"
+            )
         state = State.connect(database_url)
     except Exception as exc:
         log.error("setup failed (database): %s", exc)

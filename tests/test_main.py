@@ -251,3 +251,13 @@ def test_state_round_trip(pg_state):
     counts = {"added": 1, "updated": 0, "skipped": 5, "failed": 0, "removed": 0}
     pg_state.record_run(datetime.now(timezone.utc), counts)
     assert pg_state.conn.execute("SELECT added, skipped FROM runs").fetchall() == [(1, 5)]
+
+
+@pytest.mark.parametrize("value", ["postgres.railway.internal", '"postgresql://u:secret@h/db"'])
+def test_main_rejects_malformed_database_url_without_echoing_it(monkeypatch, caplog, value):
+    monkeypatch.setattr("dotenv.load_dotenv", lambda *a, **k: None)
+    monkeypatch.setenv("DATABASE_URL", value)
+    with caplog.at_level(logging.ERROR):
+        assert main.main() == 1
+    assert "must be a URL starting with postgresql://" in caplog.text
+    assert value not in caplog.text
